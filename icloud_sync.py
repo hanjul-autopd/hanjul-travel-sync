@@ -376,12 +376,62 @@ def write_travel(w):
     return {"ok": True, "created": bool(f.get("new"))}
 
 
+VTZ = ("BEGIN:VTIMEZONE\r\nTZID:Asia/Seoul\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\n"
+       "TZOFFSETFROM:+0900\r\nTZOFFSETTO:+0900\r\nTZNAME:KST\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n")
+
+
+def selftest():
+    """임시 iCloud 일정(2027-03-01 03:00, 단일 1건 + 매주 3회 1건)을 만들어 저장 규칙을 실제 서버에서 확인하고 지운다."""
+    import uuid
+    cal = calendars()[0]
+    ok = True
+    for kind in ("single", "recurring"):
+        uid = "hanjul-selftest-" + uuid.uuid4().hex
+        href = cal.rstrip("/") + "/" + uid + ".ics"
+        rr = "RRULE:FREQ=WEEKLY;COUNT=3\r\n" if kind == "recurring" else ""
+        ics = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//hanjul//selftest//KO\r\n" + VTZ +
+               "BEGIN:VEVENT\r\nUID:" + uid + "\r\nDTSTAMP:" + utc_stamp(dt.datetime.now(KST)) +
+               "\r\nDTSTART;TZID=Asia/Seoul:20270301T030000\r\nDTEND;TZID=Asia/Seoul:20270301T031000\r\n" + rr +
+               "SUMMARY:[자동화 테스트] iCloud 저장 임시\r\nLOCATION:테스트 장소\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        c, _ = dav("PUT", href, ics.encode("utf-8"), headers={"If-None-Match": "*", "Content-Type": "text/calendar; charset=utf-8"})
+        log("[%s] 임시 일정 생성 %d" % (kind, c.status_code))
+        if c.status_code not in (200, 201, 204):
+            ok = False
+            continue
+        try:
+            day = 8 if kind == "recurring" else 1
+            occ = int(dt.datetime(2027, 3, day, 3, 0, tzinfo=KST).timestamp() * 1000)
+            w = {"href": href, "start": occ, "recurring": kind == "recurring", "minutes": 15, "mine": None}
+            r1 = write_travel(w)
+            r2 = write_travel(dict(w, mine=15))
+            r3 = write_travel(dict(w, minutes=20, mine=15))
+            r4 = write_travel(dict(w, minutes=25, mine=None))
+            log("[%s] 15분 저장 %s / 같은 값 재저장 %s / 20분 변경 %s / 수동값 보호 %s" % (kind, r1, r2, r3, r4))
+            g = get(href)
+            cal_obj = icalendar.Calendar.from_ical(g.content)
+            occs = recurring_ical_events.of(cal_obj).between(dt.datetime(2027, 2, 28, tzinfo=KST), dt.datetime(2027, 3, 31, tzinfo=KST))
+            shown = [(o.decoded("DTSTART").strftime("%m/%d %H:%M"), str(o.get("X-APPLE-TRAVEL-DURATION") or "-")) for o in occs]
+            log("[%s] 서버 재조회 회차별 이동시간 %s" % (kind, shown))
+            expect = [("03/01 03:00", "PT20M")] if kind == "single" else [("03/01 03:00", "-"), ("03/08 03:00", "PT20M"), ("03/15 03:00", "-")]
+            good = r1.get("ok") and r2.get("unchanged") and r3.get("ok") and r4.get("why") == "MANUAL_VALUE_KEPT" and shown == expect
+            log("[%s] 판정 %s" % (kind, "통과" if good else "실패"))
+            ok = ok and bool(good)
+        finally:
+            d, _ = dav("DELETE", href)
+            log("[%s] 임시 일정 삭제 %d" % (kind, d.status_code))
+    if not ok:
+        sys.exit(1)
+
+
 def main():
     missing = [k for k, v in (("ICLOUD_USER", USER), ("ICLOUD_APP_PASSWORD", PASSWORD),
                               ("ENGINE_URL", ENGINE_URL), ("ENGINE_TOKEN", ENGINE_TOKEN)) if not v]
     if missing:
         log("설정 없음: " + ",".join(missing))
         sys.exit(1)
+    if MODE == "selftest":
+        selftest()
+        return
     t0 = time.time()
     cal_count, events = collect()
     log("iCloud 캘린더 %d개, 일정 %d건 읽음 (%.1fs)" % (cal_count, len(events), time.time() - t0))
