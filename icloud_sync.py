@@ -26,6 +26,8 @@ KST = ZoneInfo("Asia/Seoul")
 NS = {"d": "DAV:", "c": "urn:ietf:params:xml:ns:caldav"}
 PAST_HOURS = 4
 HORIZON_DAYS = 90
+ENGINE_TIMEOUT = 150  # 평소 응답은 수십 초 안. 멈춘 연결을 오래 붙잡지 않고 다시 시도한다
+ENGINE_TRIES = 2
 
 USER = os.environ.get("ICLOUD_USER", "").strip()
 PASSWORD = os.environ.get("ICLOUD_APP_PASSWORD", "").strip()
@@ -44,8 +46,23 @@ def log(msg):
 # ---------------- 엔진(Apps Script) ----------------
 def engine(op, **payload):
     payload.update({"token": ENGINE_TOKEN, "op": op})
-    r = requests.post(ENGINE_URL, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                      headers={"Content-Type": "application/json"}, timeout=300)
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    r, why = None, ""
+    for attempt in range(1, ENGINE_TRIES + 1):  # 같은 요청을 다시 보내도 중복 저장되지 않는다(엔진이 결과 기록으로 판단)
+        try:
+            r = requests.post(ENGINE_URL, data=body, headers={"Content-Type": "application/json"},
+                              timeout=(15, ENGINE_TIMEOUT))
+        except requests.RequestException as ex:  # 예외 문구에는 주소가 들어가므로 종류만 남긴다
+            r, why = None, type(ex).__name__
+        else:
+            if r.status_code < 500 and r.status_code != 429:
+                break
+            why = "HTTP_%d" % r.status_code
+        log("엔진 응답 없음 %d/%d (%s)" % (attempt, ENGINE_TRIES, why))
+        if attempt < ENGINE_TRIES:
+            time.sleep(5)
+    if r is None:
+        raise SystemExit("ENGINE_NO_RESPONSE_" + why)
     if r.status_code != 200:
         raise SystemExit("ENGINE_HTTP_%d" % r.status_code)
     try:
